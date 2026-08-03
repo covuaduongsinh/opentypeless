@@ -142,6 +142,19 @@ fn get_tray_labels(lang: &str) -> TrayLabels {
             about: "Informazioni su OpenTypeless",
             quit: "Esci",
         },
+        "vi" => TrayLabels {
+            show_window: "Hiện cửa sổ",
+            hide_window: "Ẩn cửa sổ",
+            start_recording: "Bắt đầu ghi",
+            stop_recording: "Dừng ghi",
+            hide_capsule_when_idle: "Ẩn viên nang khi rảnh",
+            keep_capsule_visible: "Giữ viên nang hiện",
+            settings: "Cài đặt",
+            history: "Lịch sử",
+            account: "Tài khoản",
+            about: "Giới thiệu OpenTypeless",
+            quit: "Thoát",
+        },
         _ => TrayLabels {
             show_window: "Show Window",
             hide_window: "Hide Window",
@@ -172,7 +185,7 @@ fn tray_language(app: &tauri::AppHandle) -> String {
                 .and_then(|value| value.as_str())
                 .map(String::from)
         })
-        .unwrap_or_else(|| "en".to_string())
+        .unwrap_or_else(|| "vi".to_string())
 }
 
 fn capsule_auto_hide_from_app_config(config: Option<&serde_json::Value>) -> bool {
@@ -293,6 +306,15 @@ mod tests {
 
         assert_eq!(labels.hide_capsule_when_idle, "Hide Capsule When Idle");
         assert_eq!(labels.keep_capsule_visible, "Keep Capsule Visible");
+    }
+
+    #[test]
+    fn tray_labels_include_vietnamese() {
+        let labels = get_tray_labels("vi");
+
+        assert_eq!(labels.settings, "Cài đặt");
+        assert_eq!(labels.quit, "Thoát");
+        assert_eq!(labels.hide_capsule_when_idle, "Ẩn viên nang khi rảnh");
     }
 
     #[test]

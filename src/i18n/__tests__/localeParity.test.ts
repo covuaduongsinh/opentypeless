@@ -8,9 +8,10 @@ import ja from '../locales/ja.json'
 import ko from '../locales/ko.json'
 import pt from '../locales/pt.json'
 import ru from '../locales/ru.json'
+import vi from '../locales/vi.json'
 import zh from '../locales/zh.json'
 
-const locales = { de, en, es, fr, it: itLocale, ja, ko, pt, ru, zh }
+const locales = { de, en, es, fr, it: itLocale, ja, ko, pt, ru, vi, zh }
 
 function leafKeys(value: unknown, prefix = ''): string[] {
   if (!value || typeof value !== 'object' || Array.isArray(value)) {

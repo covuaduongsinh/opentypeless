@@ -9,7 +9,7 @@ export function WelcomeStep() {
   const config = useAppStore((s) => s.config)
   const updateConfig = useAppStore((s) => s.updateConfig)
 
-  const currentLang = config.ui_language || i18n.language || 'en'
+  const currentLang = config.ui_language || i18n.language || 'vi'
 
   const handleSelectLanguage = (value: string) => {
     i18n.changeLanguage(value)

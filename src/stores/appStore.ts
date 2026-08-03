@@ -786,7 +786,7 @@ const defaultConfig: AppConfig = {
   history_enabled: true,
   history_retention_days: 0,
   history_max_entries: 5000,
-  ui_language: 'en',
+  ui_language: 'vi',
   capsule_auto_hide: true,
 }
 

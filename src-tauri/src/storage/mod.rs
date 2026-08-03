@@ -434,7 +434,7 @@ impl Default for AppConfig {
             history_enabled: true,
             history_retention_days: 0,
             history_max_entries: DEFAULT_HISTORY_MAX_ENTRIES,
-            ui_language: "en".to_string(),
+            ui_language: "vi".to_string(),
             capsule_auto_hide: false,
         }
     }

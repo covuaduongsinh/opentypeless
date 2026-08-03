@@ -2,17 +2,22 @@ import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/re
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { UpdatePrompt } from '../UpdatePrompt'
 
-const { mockCheck, mockRelaunch } = vi.hoisted(() => ({
+const { mockCheck, mockRelaunch, mockIsAppUpdaterEnabled } = vi.hoisted(() => ({
   mockCheck: vi.fn(),
   mockRelaunch: vi.fn(),
+  mockIsAppUpdaterEnabled: vi.fn(() => false),
 }))
 
 vi.mock('@tauri-apps/plugin-updater', () => ({
-  check: mockCheck,
+  check: (...args: unknown[]) => mockCheck(...args),
 }))
 
 vi.mock('@tauri-apps/plugin-process', () => ({
-  relaunch: mockRelaunch,
+  relaunch: (...args: unknown[]) => mockRelaunch(...args),
+}))
+
+vi.mock('../../lib/update-policy', () => ({
+  isAppUpdaterEnabled: () => mockIsAppUpdaterEnabled(),
 }))
 
 vi.mock('react-i18next', () => ({
@@ -41,12 +46,32 @@ vi.mock('react-i18next', () => ({
 
 afterEach(() => {
   cleanup()
-  vi.clearAllMocks()
+  mockCheck.mockReset()
+  mockRelaunch.mockReset()
+  mockIsAppUpdaterEnabled.mockReset()
+  mockIsAppUpdaterEnabled.mockReturnValue(false)
 })
 
 describe('UpdatePrompt', () => {
+  it('does not check or show UI when auto-update is disabled', async () => {
+    mockIsAppUpdaterEnabled.mockReturnValue(false)
+    mockCheck.mockResolvedValue({
+      version: '9.9.9',
+      downloadAndInstall: vi.fn(),
+    })
+
+    render(<UpdatePrompt />)
+
+    // Give effects a tick; check must never run
+    await waitFor(() => {
+      expect(mockCheck).not.toHaveBeenCalled()
+    })
+    expect(screen.queryByText('Update available')).not.toBeInTheDocument()
+  })
+
   it('stays hidden when no update is available', async () => {
-    mockCheck.mockResolvedValueOnce(null)
+    mockIsAppUpdaterEnabled.mockReturnValue(true)
+    mockCheck.mockResolvedValue(null)
 
     render(<UpdatePrompt />)
 
@@ -55,8 +80,9 @@ describe('UpdatePrompt', () => {
   })
 
   it('shows an available update and relaunches after installing it', async () => {
+    mockIsAppUpdaterEnabled.mockReturnValue(true)
     const downloadAndInstall = vi.fn().mockResolvedValue(undefined)
-    mockCheck.mockResolvedValueOnce({
+    mockCheck.mockResolvedValue({
       version: '0.1.42',
       downloadAndInstall,
     })
@@ -75,7 +101,8 @@ describe('UpdatePrompt', () => {
   })
 
   it('shows a download fallback when install fails', async () => {
-    mockCheck.mockResolvedValueOnce({
+    mockIsAppUpdaterEnabled.mockReturnValue(true)
+    mockCheck.mockResolvedValue({
       version: '0.1.42',
       downloadAndInstall: vi.fn().mockRejectedValue(new Error('network')),
     })

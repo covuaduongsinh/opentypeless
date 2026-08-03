@@ -10,9 +10,10 @@ import es from './locales/es.json'
 import pt from './locales/pt.json'
 import ru from './locales/ru.json'
 import it from './locales/it.json'
+import vi from './locales/vi.json'
 
 const savedLang =
-  typeof localStorage !== 'undefined' ? localStorage.getItem('ui_language') || 'en' : 'en'
+  typeof localStorage !== 'undefined' ? localStorage.getItem('ui_language') || 'vi' : 'vi'
 
 i18n.use(initReactI18next).init({
   resources: {
@@ -26,10 +27,11 @@ i18n.use(initReactI18next).init({
     pt: { translation: pt },
     ru: { translation: ru },
     it: { translation: it },
+    vi: { translation: vi },
   },
   lng: savedLang,
   fallbackLng: 'en',
-  supportedLngs: ['en', 'zh', 'ja', 'ko', 'fr', 'de', 'es', 'pt', 'ru', 'it'],
+  supportedLngs: ['en', 'zh', 'ja', 'ko', 'fr', 'de', 'es', 'pt', 'ru', 'it', 'vi'],
   interpolation: { escapeValue: false },
 })
 

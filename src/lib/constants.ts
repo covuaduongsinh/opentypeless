@@ -1,5 +1,6 @@
 // App metadata
 export const UI_LANGUAGES = [
+  { value: 'vi', label: 'Tiếng Việt' },
   { value: 'en', label: 'English' },
   { value: 'zh', label: '中文' },
   { value: 'ja', label: '日本語' },

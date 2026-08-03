@@ -3,6 +3,7 @@ import { Download, RefreshCw, X } from 'lucide-react'
 import { check, type Update } from '@tauri-apps/plugin-updater'
 import { relaunch } from '@tauri-apps/plugin-process'
 import { useTranslation } from 'react-i18next'
+import { isAppUpdaterEnabled } from '../lib/update-policy'
 
 type InstallState = 'idle' | 'installing' | 'error'
 
@@ -11,8 +12,11 @@ export function UpdatePrompt() {
   const [update, setUpdate] = useState<Update | null>(null)
   const [dismissed, setDismissed] = useState(false)
   const [installState, setInstallState] = useState<InstallState>('idle')
+  const updaterEnabled = isAppUpdaterEnabled()
 
   useEffect(() => {
+    if (!updaterEnabled) return
+
     let cancelled = false
 
     check()
@@ -28,9 +32,9 @@ export function UpdatePrompt() {
     return () => {
       cancelled = true
     }
-  }, [])
+  }, [updaterEnabled])
 
-  if (!update || dismissed) return null
+  if (!updaterEnabled || !update || dismissed) return null
 
   const installUpdate = async () => {
     setInstallState('installing')
