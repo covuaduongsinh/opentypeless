@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef } from 'react'
+import { useState, useEffect, useRef, useCallback } from 'react'
 import { useTranslation } from 'react-i18next'
 import {
   LogOut,
@@ -9,33 +9,40 @@ import {
   ClipboardCheck,
   Mail,
   KeyRound,
+  UserCircle,
+  RefreshCw,
 } from 'lucide-react'
 import { openUrl } from '@tauri-apps/plugin-opener'
 import { readText } from '@tauri-apps/plugin-clipboard-manager'
 import { hasManagedCloudAccess, useAuthStore } from '../../stores/authStore'
-import { useAppStore } from '../../stores/appStore'
 import { API_BASE_URL } from '../../lib/constants'
-import { uploadBackup, downloadBackup, createPortalSession } from '../../lib/api'
-import { createBackupSettings, mergeBackupSettings } from '../../lib/backup-settings'
-import {
-  getConfig,
-  restoreBackupData,
-  setAutoStart,
-  updateConfig as persistConfig,
-} from '../../lib/tauri'
+import { usageWords } from '../../lib/usage-words'
+import { useRoute } from '../../lib/router'
+import { createPortalSession } from '../../lib/api'
+import { openDesktopCheckout } from '../../lib/desktop-checkout-order'
 import {
   EMAIL_VERIFICATION_STATE_TTL_MS,
   OAUTH_STATE_TTL_MS,
   clearOAuthState,
   handleDeepLinkUrl,
 } from '../../lib/deep-link'
+import {
+  claimDesktopAuthCallbackURL,
+  createDesktopWebAuthURL,
+  DesktopAuthError,
+} from '../../lib/desktop-auth-callback'
+import { readPendingDesktopCheckout } from '../../lib/desktop-checkout-intent'
 import { shouldRefreshSubscriptionOnAccountOpen } from '../../lib/subscription-refresh-policy'
-import { createDesktopAuthCallbackURL } from '../../lib/desktop-auth-callback'
 import { PasswordDialog } from './PasswordDialog'
 import { PasswordField } from './PasswordField'
+import { useAccountBackup } from './useAccountBackup'
+import { QuotaBar } from './QuotaBar'
+import { HistorySyncAuthorization } from './HistorySyncAuthorization'
+import { toast } from '../toast-service'
+import { Modal } from '../shared/Modal'
+import { AppLogo } from '../shared/AppLogo'
 
-type Tab = 'signin' | 'signup'
-type AuthMode = 'auth' | 'forgot' | 'forgot-sent'
+type AuthMode = 'auth' | 'forgot'
 
 function accountErrorMessage(message: string | null, t: ReturnType<typeof useTranslation>['t']) {
   if (!message) return null
@@ -50,92 +57,130 @@ function accountErrorMessage(message: string | null, t: ReturnType<typeof useTra
       'Could not reach OpenTypeless cloud. Check your connection and try again.',
     )
   }
-  return message
+  return t('account.signInUnavailable')
 }
 
-export function AccountPage() {
-  const { user, loading } = useAuthStore()
-
-  if (loading && !user) {
-    return (
-      <div className="flex items-center justify-center py-20">
-        <Loader2 size={20} className="animate-spin text-text-tertiary" />
-      </div>
+function desktopAuthErrorMessage(
+  error: DesktopAuthError,
+  t: ReturnType<typeof useTranslation>['t'],
+) {
+  if (error.status !== null) {
+    return t(
+      'account.signInUnavailableWithStatus',
+      'The sign-in service is temporarily unavailable (HTTP {{status}}). Please try again later.',
+      { status: error.status },
     )
   }
+  return t(
+    'account.signInUnavailable',
+    'The sign-in service is temporarily unavailable. Please try again later.',
+  )
+}
 
+export function AccountPage({ embedded = false }: { embedded?: boolean } = {}) {
+  const { user } = useAuthStore()
+
+  let content: React.ReactNode
   if (!user) {
-    return <AuthForm />
+    content = <AuthForm />
+  } else {
+    content = <AccountDetails key={user.id} embedded={embedded} />
   }
 
-  return <AccountDetails />
+  return embedded ? (
+    <div className={`account-embedded${user ? '' : ' account-embedded-auth'}`}>{content}</div>
+  ) : (
+    content
+  )
 }
 
 function AuthForm() {
-  const [tab, setTab] = useState<Tab>('signin')
   const [mode, setMode] = useState<AuthMode>('auth')
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
-  const [name, setName] = useState('')
-  const {
-    signIn,
-    signUp,
-    requestPasswordReset,
-    loading,
-    error,
-    emailVerificationPending,
-    resendVerification,
-  } = useAuthStore()
+  const { signIn, loading, error, emailVerificationPending } = useAuthStore()
   const [localError, setLocalError] = useState<string | null>(null)
-  const [resent, setResent] = useState(false)
-  const [oauthPending, setOauthPending] = useState<'google' | 'github' | null>(null)
+  const [oauthPending, setOauthPending] = useState<'google' | 'github' | 'browser' | null>(null)
+  const oauthDeadline = useRef<number | null>(null)
+  const loginAttemptRef = useRef(0)
+  const clipboardAttemptRef = useRef<number | null>(null)
   const { t, i18n } = useTranslation()
+  const authLocale = i18n.resolvedLanguage ?? i18n.language ?? 'en'
+  const pendingCheckout = readPendingDesktopCheckout(localStorage)
+  const pendingPlan =
+    pendingCheckout?.product === 'lifetime_starter' ? t('upgrade.lifetime') : t('upgrade.pro')
 
-  // Keep the UI timeout aligned with the persisted OAuth state TTL.
+  useEffect(
+    () => () => {
+      loginAttemptRef.current += 1
+    },
+    [],
+  )
+
+  // Keep the UI timeout aligned with the in-memory OAuth proof TTL.
   useEffect(() => {
-    if (!oauthPending) return
-    const timer = setTimeout(() => {
-      setOauthPending(null)
-      clearOAuthState()
-      setLocalError(t('account.oauthTimeout', 'Sign in timed out. Please try again.'))
-    }, OAUTH_STATE_TTL_MS)
+    if (!oauthPending) {
+      oauthDeadline.current = null
+      return
+    }
+    if (oauthDeadline.current === null) {
+      oauthDeadline.current =
+        performance.now() +
+        (oauthPending === 'browser' ? EMAIL_VERIFICATION_STATE_TTL_MS : OAUTH_STATE_TTL_MS)
+    }
+    const attempt = loginAttemptRef.current
+    const timer = setTimeout(
+      () => {
+        if (loginAttemptRef.current !== attempt) return
+        loginAttemptRef.current += 1
+        setOauthPending(null)
+        clearOAuthState()
+        setLocalError(t('account.oauthTimeout', 'Sign in timed out. Please try again.'))
+      },
+      Math.max(0, oauthDeadline.current - performance.now()),
+    )
     return () => clearTimeout(timer)
   }, [oauthPending, t])
 
-  const displayError = accountErrorMessage(localError ?? error, t)
+  const displayError = localError ?? accountErrorMessage(error, t)
+
+  const handleBrowserAuth = async (browserMode: 'signup' | 'verify' | 'forgot') => {
+    const attempt = ++loginAttemptRef.current
+    try {
+      setOauthPending('browser')
+      setLocalError(null)
+      useAuthStore.setState({ error: null })
+      const url = await createDesktopWebAuthURL(
+        browserMode,
+        EMAIL_VERIFICATION_STATE_TTL_MS,
+        authLocale,
+      )
+      if (loginAttemptRef.current !== attempt) return
+      await openUrl(url)
+    } catch (error) {
+      if (loginAttemptRef.current !== attempt) return
+      clearOAuthState()
+      setOauthPending(null)
+      setLocalError(
+        error instanceof DesktopAuthError
+          ? desktopAuthErrorMessage(error, t)
+          : t('account.oauthFailed'),
+      )
+    }
+  }
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault()
     setLocalError(null)
     try {
       if (mode === 'forgot') {
-        await requestPasswordReset(email, i18n.resolvedLanguage ?? i18n.language ?? 'en')
-        setMode('forgot-sent')
-      } else if (tab === 'signin') {
-        const verificationCallbackURL = createDesktopAuthCallbackURL(
-          EMAIL_VERIFICATION_STATE_TTL_MS,
-        )
-        await signIn(email, password, { verificationCallbackURL })
-        if (!useAuthStore.getState().emailVerificationPending) {
-          clearOAuthState()
-        }
+        await handleBrowserAuth('forgot')
       } else {
-        if (!name.trim()) {
-          setLocalError(t('account.nameRequired'))
-          return
-        }
-        if (password.length < 8) {
-          setLocalError(t('account.passwordMinLength'))
-          return
-        }
-        const verificationCallbackURL = createDesktopAuthCallbackURL(
-          EMAIL_VERIFICATION_STATE_TTL_MS,
-        )
-        await signUp(email, password, name, { verificationCallbackURL })
+        await signIn(email, password)
       }
-    } catch {
-      if (!useAuthStore.getState().emailVerificationPending) {
-        clearOAuthState()
+    } catch (error) {
+      if (error instanceof DesktopAuthError) {
+        setLocalError(desktopAuthErrorMessage(error, t))
       }
       // Error already set in store
     }
@@ -143,7 +188,7 @@ function AuthForm() {
 
   if (emailVerificationPending) {
     return (
-      <div className="max-w-[340px] mx-auto py-8 px-6 space-y-5 text-[13px] text-center">
+      <div className="account-auth space-y-5 text-[14px]">
         <Mail size={32} className="mx-auto text-text-secondary" aria-hidden="true" />
         <h2 className="text-[16px] font-semibold text-text-primary">
           {t('account.verifyEmailTitle', 'Check your email')}
@@ -157,35 +202,24 @@ function AuthForm() {
         <div className="flex flex-col items-center gap-2 mt-4">
           <button
             onClick={async () => {
-              setResent(false)
-              const verificationCallbackURL = createDesktopAuthCallbackURL(
-                EMAIL_VERIFICATION_STATE_TTL_MS,
-              )
-              await resendVerification({ verificationCallbackURL })
-              // Only show success if store didn't set an error
-              if (!useAuthStore.getState().error) {
-                setResent(true)
-              }
+              await handleBrowserAuth('verify')
             }}
-            disabled={loading}
+            disabled={loading || oauthPending === 'browser'}
             className="px-4 py-2 rounded-[8px] bg-accent text-white text-[13px] font-medium cursor-pointer border-none hover:opacity-90 transition-opacity disabled:opacity-50"
           >
-            {loading
+            {loading || oauthPending === 'browser'
               ? t('account.sending', 'Sending...')
               : t('account.resendVerification', 'Resend verification email')}
           </button>
-          {resent && (
-            <p className="text-green-500 text-[12px]">
-              {t('account.verificationResent', 'Verification email sent!')}
-            </p>
+          {displayError && (
+            <p className="text-error text-[12px] [overflow-wrap:anywhere]">{displayError}</p>
           )}
-          {error && <p className="text-red-500 text-[12px]">{error}</p>}
           <button
             onClick={() => {
+              loginAttemptRef.current += 1
               useAuthStore.setState({ emailVerificationPending: false, pendingEmail: null })
               clearOAuthState()
-              setTab('signin')
-              setResent(false)
+              setOauthPending(null)
             }}
             className="px-4 py-2 rounded-[8px] bg-bg-secondary border border-border text-text-primary text-[13px] cursor-pointer hover:bg-bg-tertiary transition-colors"
           >
@@ -197,90 +231,63 @@ function AuthForm() {
   }
 
   const handleOAuth = async (provider: 'google' | 'github') => {
+    const attempt = ++loginAttemptRef.current
     try {
       setOauthPending(provider)
       setLocalError(null)
       useAuthStore.setState({ error: null })
-      const callbackURL = createDesktopAuthCallbackURL()
+      const callbackURL = await claimDesktopAuthCallbackURL(OAUTH_STATE_TTL_MS, authLocale)
+      if (!callbackURL || loginAttemptRef.current !== attempt) return
       // Open the desktop-oauth bridge route in the system browser. The server
       // internally POSTs to Better Auth, then 302-redirects the browser to the
       // OAuth provider while forwarding the state cookie — keeping cookie and
       // callback in the same browser context.
       const url = `${API_BASE_URL}/api/auth/desktop-oauth?provider=${provider}&callbackURL=${encodeURIComponent(callbackURL)}`
       await openUrl(url)
-    } catch {
+    } catch (error) {
+      if (loginAttemptRef.current !== attempt) return
+      clearOAuthState()
       setOauthPending(null)
-      setLocalError(t('account.oauthFailed'))
+      setLocalError(
+        error instanceof DesktopAuthError
+          ? desktopAuthErrorMessage(error, t)
+          : t('account.oauthFailed'),
+      )
     }
   }
 
   const handleClipboardOAuth = async () => {
+    const attempt = loginAttemptRef.current
+    if (clipboardAttemptRef.current === attempt) return
+    clipboardAttemptRef.current = attempt
+    const isCurrentAttempt = () => loginAttemptRef.current === attempt
     setLocalError(null)
     try {
       const text = (await readText()).trim()
-      const handled = await handleDeepLinkUrl(text)
+      if (!isCurrentAttempt()) return
+      const handled = await handleDeepLinkUrl(text, isCurrentAttempt)
+      if (!isCurrentAttempt()) return
       if (!handled) {
         setLocalError(t('account.oauthClipboardInvalid', 'No valid sign-in link found.'))
       }
     } catch {
+      if (!isCurrentAttempt()) return
       setLocalError(t('account.oauthClipboardInvalid', 'No valid sign-in link found.'))
+    } finally {
+      if (clipboardAttemptRef.current === attempt) clipboardAttemptRef.current = null
     }
-  }
-
-  if (mode === 'forgot-sent') {
-    return (
-      <div className="max-w-[340px] mx-auto py-8 px-6 space-y-4 text-[13px] text-center">
-        <Mail size={28} className="mx-auto text-text-secondary" aria-hidden="true" />
-        <h2 className="text-[16px] font-semibold text-text-primary">
-          {t('account.resetLinkSent', 'Check your email')}
-        </h2>
-        <p className="text-text-secondary">
-          {t(
-            'account.resetLinkSentDesc',
-            'If an account exists for that email, a password reset link is on its way.',
-          )}
-        </p>
-        <button
-          type="button"
-          onClick={() => {
-            setMode('auth')
-            setTab('signin')
-            setLocalError(null)
-          }}
-          className="px-4 py-2 rounded-[8px] border border-border bg-transparent text-text-primary text-[13px] cursor-pointer hover:bg-bg-secondary transition-colors"
-        >
-          {t('account.backToSignIn', 'Back to Sign In')}
-        </button>
-      </div>
-    )
   }
 
   if (oauthPending) {
     return (
-      <div className="max-w-[340px] mx-auto py-8 px-6 text-[13px] text-center">
-        <div
-          className="rounded-[20px] p-8 space-y-5"
-          style={{
-            background: 'var(--bg-elevated)',
-            boxShadow: `
-              0 4px 20px rgba(0,0,0,0.07),
-              0 10px 40px rgba(0,0,0,0.03),
-              inset 0 2px 6px rgba(255,255,255,0.8),
-              inset 0 -2px 6px rgba(0,0,0,0.05)
-            `,
-          }}
-        >
+      <div className="account-auth text-[14px] text-center">
+        <div className="space-y-5">
           {/* Provider icon with breathing animation */}
           <div className="flex justify-center">
-            <div
-              className="w-12 h-12 rounded-[14px] flex items-center justify-center animate-[jelly-breathe_2s_ease-in-out_infinite]"
-              style={{
-                background: 'var(--bg-secondary)',
-                boxShadow:
-                  'inset 0 1px 3px rgba(255,255,255,0.6), inset 0 -1px 3px rgba(0,0,0,0.04)',
-              }}
-            >
-              {oauthPending === 'google' ? (
+            <div className="w-12 h-12 rounded-[12px] flex items-center justify-center bg-bg-secondary">
+              {oauthPending === 'browser' ? (
+                <UserCircle size={24} className="text-accent" />
+              ) : oauthPending === 'google' ? (
                 <svg width="24" height="24" viewBox="0 0 24 24">
                   <path
                     d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92a5.06 5.06 0 0 1-2.2 3.32v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.1z"
@@ -325,33 +332,33 @@ function AuthForm() {
             </p>
           </div>
 
-          {/* Shimmer bar */}
-          <div className="h-1 rounded-full overflow-hidden bg-bg-secondary mx-8">
-            <div
-              className="h-full rounded-full animate-[shimmer-sweep_1.5s_ease-in-out_infinite]"
-              style={{
-                background: 'linear-gradient(90deg, transparent, var(--accent), transparent)',
-                width: '40%',
-              }}
+          <div className="flex justify-center">
+            <Loader2
+              size={18}
+              className="animate-spin text-accent motion-reduce:animate-none"
+              aria-hidden="true"
             />
           </div>
 
-          {displayError && <p className="text-error text-[12px]">{displayError}</p>}
+          {displayError && (
+            <p className="text-error text-[12px] [overflow-wrap:anywhere]">{displayError}</p>
+          )}
 
           <div className="flex flex-col gap-2">
             <button
               onClick={handleClipboardOAuth}
-              className="px-4 py-2 rounded-[10px] border border-border bg-bg-secondary text-text-primary text-[12px] cursor-pointer hover:bg-bg-tertiary transition-colors inline-flex items-center justify-center gap-2"
+              className="btn-outline min-h-10 px-4 text-[14px] cursor-pointer inline-flex items-center justify-center gap-2"
             >
               <ClipboardCheck size={14} />
               {t('account.completeFromClipboard', 'Complete from clipboard')}
             </button>
             <button
               onClick={() => {
+                loginAttemptRef.current += 1
                 setOauthPending(null)
                 clearOAuthState()
               }}
-              className="px-4 py-2 rounded-[10px] border border-border bg-transparent text-text-secondary text-[12px] cursor-pointer hover:bg-bg-secondary transition-colors"
+              className="btn-outline min-h-10 px-4 text-[14px] cursor-pointer"
             >
               {t('account.cancel', 'Cancel')}
             </button>
@@ -364,139 +371,117 @@ function AuthForm() {
   const forgotMode = mode === 'forgot'
 
   return (
-    <div className="max-w-[340px] mx-auto py-8 px-6 space-y-5 text-[13px]">
-      <div className="text-center mb-2">
-        <h1 className="text-[18px] font-semibold text-text-primary">
+    <div className="account-auth account-auth-form text-[14px]">
+      <div data-auth-heading className="mb-2">
+        <div className="mb-4 flex justify-center">
+          <AppLogo size={48} />
+        </div>
+        <h1 className="text-[30px] leading-[34px] font-medium text-text-primary">
           {forgotMode
             ? t('account.forgotPasswordTitle', 'Forgot your password?')
-            : t('account.title')}
+            : t('account.signIn')}
         </h1>
-        <p className="text-text-secondary mt-1">
+        <p className="mt-2 text-[16px] leading-5 text-text-secondary">
           {forgotMode
             ? t(
-                'account.forgotPasswordDescription',
-                'Enter your email and we will send a secure reset link.',
+                'account.forgotPasswordBrowserDescription',
+                'Continue in your browser to complete human verification and request a secure reset link.',
               )
             : t('account.subtitle')}
         </p>
       </div>
 
-      {/* Tab switcher */}
-      {!forgotMode && (
-        <div className="flex border border-border rounded-[8px] overflow-hidden">
-          <button
-            onClick={() => {
-              setTab('signin')
-              setLocalError(null)
-            }}
-            className={`flex-1 py-2 text-[13px] font-medium border-none cursor-pointer transition-colors ${
-              tab === 'signin'
-                ? 'bg-bg-secondary text-text-primary'
-                : 'bg-transparent text-text-secondary hover:text-text-primary'
-            }`}
-          >
-            {t('account.signIn')}
-          </button>
-          <button
-            onClick={() => {
-              setTab('signup')
-              setLocalError(null)
-            }}
-            className={`flex-1 py-2 text-[13px] font-medium border-none cursor-pointer transition-colors ${
-              tab === 'signup'
-                ? 'bg-bg-secondary text-text-primary'
-                : 'bg-transparent text-text-secondary hover:text-text-primary'
-            }`}
-          >
-            {t('account.signUp')}
-          </button>
+      {!forgotMode && pendingCheckout && (
+        <div
+          role="status"
+          className="flex items-center gap-2 rounded-[8px] border border-border bg-bg-secondary/50 px-3 py-2 text-[12px] text-text-secondary"
+        >
+          <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-accent" aria-hidden="true" />
+          <span>{t('upgrade.continueAfterSignIn', { plan: pendingPlan })}</span>
         </div>
       )}
 
-      <form onSubmit={handleSubmit} className="space-y-3">
-        {!forgotMode && tab === 'signup' && (
-          <input
-            type="text"
-            aria-label={t('account.name')}
-            autoComplete="name"
-            placeholder={t('account.name')}
-            value={name}
-            onChange={(e) => setName(e.target.value)}
-            className="w-full px-3 py-2 rounded-[8px] border border-border bg-bg-secondary text-text-primary text-[13px] outline-none focus:border-accent transition-colors"
-          />
-        )}
-        <input
-          type="email"
-          aria-label={t('account.email')}
-          autoComplete="email"
-          placeholder={t('account.email')}
-          value={email}
-          onChange={(e) => {
-            setEmail(e.target.value)
-            useAuthStore.setState({ error: null })
-          }}
-          className="w-full px-3 py-2 rounded-[8px] border border-border bg-bg-secondary text-text-primary text-[13px] outline-none focus:border-accent transition-colors"
-          required
-        />
-        {!forgotMode && (
-          <>
-            <PasswordField
-              label={t('account.password')}
-              value={password}
-              onChange={(value) => {
-                setPassword(value)
-                useAuthStore.setState({ error: null })
-              }}
-              autoComplete={tab === 'signin' ? 'current-password' : 'new-password'}
-            />
-            {tab === 'signin' && (
-              <div className="text-right">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setMode('forgot')
-                    setLocalError(null)
-                    useAuthStore.setState({ error: null })
-                  }}
-                  className="p-0 text-[12px] text-accent bg-transparent border-none cursor-pointer hover:underline"
-                >
-                  {t('account.forgotPassword', 'Forgot password?')}
-                </button>
-              </div>
-            )}
-          </>
-        )}
-        {displayError && <p className="text-red-500 text-[12px]">{displayError}</p>}
-        <button
-          type="submit"
-          disabled={loading}
-          className="w-full py-2 rounded-[8px] bg-accent text-white text-[13px] font-medium cursor-pointer border-none hover:opacity-90 transition-opacity disabled:opacity-50 flex items-center justify-center gap-2"
-        >
-          {loading && <Loader2 size={14} className="animate-spin" />}
-          {forgotMode
-            ? t('account.sendResetLink', 'Send reset link')
-            : tab === 'signin'
-              ? t('account.signIn')
-              : t('account.signUp')}
-        </button>
-        {forgotMode && (
+      {forgotMode ? (
+        <div className="space-y-3">
+          {displayError && (
+            <p className="text-error text-[12px] [overflow-wrap:anywhere]">{displayError}</p>
+          )}
+          <button
+            type="button"
+            onClick={() => handleBrowserAuth('forgot')}
+            className="w-full py-2 rounded-[8px] bg-accent text-white text-[13px] font-medium cursor-pointer border-none hover:opacity-90 transition-opacity"
+          >
+            {t('account.sendResetLink', 'Send reset link')}
+          </button>
           <button
             type="button"
             onClick={() => {
               setMode('auth')
-              setTab('signin')
               setLocalError(null)
             }}
             className="w-full py-2 text-[12px] text-accent bg-transparent border-none cursor-pointer hover:underline"
           >
             {t('account.backToSignIn', 'Back to Sign In')}
           </button>
-        )}
-      </form>
+        </div>
+      ) : (
+        <form onSubmit={handleSubmit} className="space-y-3">
+          <label className="block text-[13px] text-text-secondary">
+            {t('account.email')}
+            <input
+              type="email"
+              aria-label={t('account.email')}
+              autoComplete="email"
+              placeholder={t('account.email')}
+              value={email}
+              onChange={(e) => {
+                setEmail(e.target.value)
+                useAuthStore.setState({ error: null })
+              }}
+              className="field-control mt-2"
+              required
+            />
+          </label>
+          <PasswordField
+            label={t('account.password')}
+            value={password}
+            onChange={(value) => {
+              setPassword(value)
+              useAuthStore.setState({ error: null })
+            }}
+            autoComplete="current-password"
+            showLabel
+          />
+          <div className="text-right">
+            <button
+              type="button"
+              onClick={() => {
+                setMode('forgot')
+                setLocalError(null)
+                useAuthStore.setState({ error: null })
+              }}
+              className="p-0 text-[12px] text-accent bg-transparent border-none cursor-pointer hover:underline"
+            >
+              {t('account.forgotPassword', 'Forgot password?')}
+            </button>
+          </div>
+          {displayError && (
+            <p className="text-error text-[12px] [overflow-wrap:anywhere]">{displayError}</p>
+          )}
+          <button
+            type="submit"
+            disabled={loading}
+            className="w-full py-2 rounded-[8px] bg-accent text-white text-[13px] font-medium cursor-pointer border-none hover:opacity-90 transition-opacity disabled:opacity-50 flex items-center justify-center gap-2"
+          >
+            {loading && <Loader2 size={14} className="animate-spin" />}
+            {t('account.signIn')}
+          </button>
+        </form>
+      )}
 
       {/* Divider */}
       {!forgotMode && (
-        <div className="flex items-center gap-3">
+        <div data-auth-divider className="flex items-center gap-3">
           <div className="flex-1 h-px bg-border" />
           <span className="text-text-tertiary text-[12px]">{t('account.orContinueWith')}</span>
           <div className="flex-1 h-px bg-border" />
@@ -505,7 +490,7 @@ function AuthForm() {
 
       {/* OAuth buttons */}
       {!forgotMode && (
-        <div className="space-y-2">
+        <div className="account-provider-actions space-y-2">
           <button
             onClick={() => handleOAuth('google')}
             className="w-full py-2 rounded-[8px] border border-border bg-transparent text-text-primary text-[13px] font-medium cursor-pointer hover:bg-bg-secondary transition-colors flex items-center justify-center gap-2"
@@ -541,52 +526,127 @@ function AuthForm() {
           </button>
         </div>
       )}
+      {!forgotMode && (
+        <div data-auth-mode-switch className="text-center">
+          <button
+            type="button"
+            className="text-[12px] text-accent hover:underline"
+            onClick={() => handleBrowserAuth('signup')}
+          >
+            {t('account.signUpInBrowser')}
+          </button>
+        </div>
+      )}
     </div>
   )
 }
 
-function AccountDetails() {
+function AccountDetails({ embedded }: { embedded: boolean }) {
+  const { navigate } = useRoute()
   const {
     user,
     plan,
     source,
     displayName,
     subscriptionEnd,
-    quotaModel,
-    displayWordsUsedEstimate,
-    displayWordsLimit,
-    displayWordsResetAt,
-    cloudWordsUsed,
-    cloudWordsLimit,
-    cloudWordsResetAt,
-    sttSecondsUsed,
-    sttSecondsLimit,
-    llmTokensUsed,
-    llmTokensLimit,
+    subscriptionStatus,
+    billingProvider,
+    canManageBilling,
+    canMigrateToStripe,
+    quotaDataAvailable,
     credentialCapability,
+    subscriptionRefreshState,
+    subscriptionRefreshLoading,
+    refreshSubscription,
     refreshCredentialCapability,
     changePassword,
     loading,
     signOut,
-    refreshSubscription,
     subscriptionRefreshedAt,
+    checkoutPending,
   } = useAuthStore()
-  const config = useAppStore((s) => s.config)
-  const history = useAppStore((s) => s.history)
-  const dictionary = useAppStore((s) => s.dictionary)
-  const correctionRules = useAppStore((s) => s.correctionRules)
-  const setConfig = useAppStore((s) => s.setConfig)
-  const setSavedConfig = useAppStore((s) => s.setSavedConfig)
-  const setHistory = useAppStore((s) => s.setHistory)
-  const setDictionary = useAppStore((s) => s.setDictionary)
-  const setCorrectionRules = useAppStore((s) => s.setCorrectionRules)
-  const { t } = useTranslation()
-  const [backupLoading, setBackupLoading] = useState(false)
-  const [backupMsg, setBackupMsg] = useState<string | null>(null)
+  const { t, i18n } = useTranslation()
+  const { backupLoading, backupMsg, handleBackup, handleRestore } = useAccountBackup()
   const [portalLoading, setPortalLoading] = useState(false)
+  const [migrationLoading, setMigrationLoading] = useState(false)
+  const [billingError, setBillingError] = useState<string | null>(null)
   const [securityOpen, setSecurityOpen] = useState(false)
+  const [restoreOwner, setRestoreOwner] = useState<typeof user>(null)
+  const restoreConfirmed = useRef(false)
+  useEffect(() => {
+    setRestoreOwner(null)
+    restoreConfirmed.current = false
+  }, [user])
   const passwordTriggerRef = useRef<HTMLButtonElement>(null)
   const subscriptionRefreshInFlightRef = useRef(false)
+  const lastManualRefresh = useRef<{ owner: typeof user; completedAt: number } | null>(null)
+  const signOutPending = useRef(false)
+  const accountMounted = useRef(false)
+  const [signingOut, setSigningOut] = useState(false)
+  const [retryingSubscription, setRetryingSubscription] = useState(false)
+  useEffect(() => {
+    accountMounted.current = true
+    return () => {
+      accountMounted.current = false
+    }
+  }, [])
+
+  const handleSignOut = () => {
+    if (!user || useAuthStore.getState().user !== user || signOutPending.current) return
+    signOutPending.current = true
+    setSigningOut(true)
+    const owner = user
+    void signOut()
+      .catch(() => {
+        if (!accountMounted.current) return
+        const currentUser = useAuthStore.getState().user
+        if (currentUser !== null && currentUser !== owner) return
+        toast.error(t('account.networkError'))
+      })
+      .finally(() => {
+        signOutPending.current = false
+        if (accountMounted.current) setSigningOut(false)
+      })
+  }
+
+  const retrySubscription = useCallback(
+    async (manual = false) => {
+      const owner = user
+      if (
+        !owner ||
+        useAuthStore.getState().user !== owner ||
+        subscriptionRefreshInFlightRef.current
+      ) {
+        return
+      }
+      const lastRefresh = lastManualRefresh.current
+      if (manual && lastRefresh?.owner === owner && Date.now() - lastRefresh.completedAt < 10_000) {
+        toast.error(t('account.subscriptionRefreshFrequent'))
+        return
+      }
+      subscriptionRefreshInFlightRef.current = true
+      setRetryingSubscription(true)
+      try {
+        await refreshSubscription()
+        if (manual && accountMounted.current && useAuthStore.getState().user === owner) {
+          if (useAuthStore.getState().subscriptionRefreshState === 'fresh') {
+            lastManualRefresh.current = { owner, completedAt: Date.now() }
+            toast.success(t('account.subscriptionRefreshSuccess'))
+          } else {
+            toast.error(t('account.subscriptionUnavailableBody'))
+          }
+        }
+      } catch {
+        if (accountMounted.current && useAuthStore.getState().user === owner) {
+          toast.error(t('account.subscriptionUnavailableBody'))
+        }
+      } finally {
+        subscriptionRefreshInFlightRef.current = false
+        if (accountMounted.current) setRetryingSubscription(false)
+      }
+    },
+    [refreshSubscription, t, user],
+  )
 
   useEffect(() => {
     if (
@@ -595,11 +655,8 @@ function AccountDetails() {
     ) {
       return
     }
-    subscriptionRefreshInFlightRef.current = true
-    void refreshSubscription().finally(() => {
-      subscriptionRefreshInFlightRef.current = false
-    })
-  }, [refreshSubscription, subscriptionRefreshedAt])
+    void retrySubscription()
+  }, [retrySubscription, subscriptionRefreshedAt])
 
   useEffect(() => {
     if (credentialCapability !== 'unknown') return
@@ -607,85 +664,53 @@ function AccountDetails() {
   }, [credentialCapability, refreshCredentialCapability])
 
   const hasCloudAccess = useAuthStore(hasManagedCloudAccess)
+  useEffect(() => {
+    if (!hasCloudAccess) setRestoreOwner(null)
+  }, [hasCloudAccess])
   const isAppSumo = source === 'appsumo'
   const isDirectLifetime = source === 'lifetime' || plan === 'lifetime_starter'
-  const canManageSubscription = source === 'creem' || plan === 'pro'
-  const wordsUsed =
-    quotaModel === 'legacy_dual_meter' && displayWordsLimit > 0
-      ? displayWordsUsedEstimate
-      : cloudWordsUsed
-  const wordsLimit =
-    quotaModel === 'legacy_dual_meter' && displayWordsLimit > 0
-      ? displayWordsLimit
-      : cloudWordsLimit
-  const wordsResetAt =
-    quotaModel === 'legacy_dual_meter' && displayWordsLimit > 0
-      ? displayWordsResetAt
-      : cloudWordsResetAt
-
-  const handleBackup = async () => {
-    setBackupLoading(true)
-    setBackupMsg(null)
-    try {
-      const safeConfig = createBackupSettings(config)
-      await uploadBackup({
-        history,
-        dictionary: { entries: dictionary, correction_rules: correctionRules },
-        settings: safeConfig,
-      })
-      setBackupMsg(t('account.toast.backupOk'))
-    } catch (e) {
-      setBackupMsg(e instanceof Error ? e.message : t('account.toast.backupFail'))
-    } finally {
-      setBackupLoading(false)
-    }
-  }
-
-  const handleRestore = async () => {
-    setBackupLoading(true)
-    setBackupMsg(null)
-    let autoStartApplied = false
-    try {
-      const data = await downloadBackup()
-      if (data.settings) {
-        const restoredConfig = mergeBackupSettings(config, data.settings)
-        if (restoredConfig.auto_start !== config.auto_start) {
-          await setAutoStart(restoredConfig.auto_start)
-          autoStartApplied = true
-        }
-        try {
-          await persistConfig(restoredConfig)
-        } catch (error) {
-          if (autoStartApplied) await setAutoStart(config.auto_start).catch(() => {})
-          throw error
-        }
-        const persistedConfig = await getConfig().catch(() => restoredConfig)
-        setConfig(persistedConfig)
-        setSavedConfig(persistedConfig)
-      }
-      if (data.history != null || data.dictionary != null) {
-        const restoredData = await restoreBackupData(data.history ?? null, data.dictionary ?? null)
-        setHistory(restoredData.history)
-        setDictionary(restoredData.dictionary)
-        setCorrectionRules(restoredData.correctionRules)
-      }
-      setBackupMsg(t('account.toast.restoreOk'))
-    } catch (e) {
-      setBackupMsg(e instanceof Error ? e.message : t('account.toast.restoreFail'))
-    } finally {
-      setBackupLoading(false)
-    }
-  }
+  const isCreemPaymentFailed =
+    billingProvider === 'creem' &&
+    canMigrateToStripe &&
+    (subscriptionStatus === 'past_due' || subscriptionStatus === 'unpaid')
+  const canManageSubscription =
+    !isCreemPaymentFailed &&
+    plan === 'pro' &&
+    !isAppSumo &&
+    !isDirectLifetime &&
+    canManageBilling &&
+    (billingProvider === 'creem' || billingProvider === 'stripe')
+  const subscriptionUnavailable = subscriptionRefreshState === 'unavailable'
+  const subscriptionStale = subscriptionRefreshState === 'stale'
+  const {
+    used: wordsUsed,
+    limit: wordsLimit,
+    resetAt: wordsResetAt,
+  } = usageWords(useAuthStore.getState())
 
   const handleManageSubscription = async () => {
     setPortalLoading(true)
+    setBillingError(null)
     try {
       const { url } = await createPortalSession()
       await openUrl(url)
-    } catch (e) {
-      setBackupMsg(e instanceof Error ? e.message : t('account.toast.subscriptionFail'))
+    } catch {
+      setBillingError(t('account.paymentPortalUnavailable'))
     } finally {
       setPortalLoading(false)
+    }
+  }
+
+  const handleMigrateToStripe = async () => {
+    if (!user) return
+    setMigrationLoading(true)
+    setBillingError(null)
+    try {
+      await openDesktopCheckout(user.id, 'pro_monthly')
+    } catch {
+      setBillingError(t('upgrade.checkoutTemporarilyUnavailable'))
+    } finally {
+      setMigrationLoading(false)
     }
   }
 
@@ -695,16 +720,91 @@ function AccountDetails() {
       : t('account.setPassword', 'Set password')
 
   return (
-    <div className="max-w-[400px] mx-auto py-8 px-6 space-y-5 text-[13px]">
-      <div className="text-center mb-2">
-        <h1 className="text-[18px] font-semibold text-text-primary">{t('account.title')}</h1>
-      </div>
+    <div className="account-details account-review space-y-4 text-[13px]">
+      {!embedded && (
+        <div className="mb-2">
+          <h1 className="text-[24px] leading-8 font-medium text-text-primary">
+            {t('account.title')}
+          </h1>
+        </div>
+      )}
+
+      {(subscriptionStale || subscriptionUnavailable) && (
+        <section
+          role="status"
+          aria-live="polite"
+          className="rounded-[8px] border border-amber-400/25 bg-amber-500/[0.06] px-2.5 py-2"
+          data-testid="subscription-refresh-notice"
+        >
+          <div className="flex items-center gap-2">
+            <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-amber-500" aria-hidden="true" />
+            <p className="min-w-0 flex-1 text-[12px] leading-4">
+              <span className="font-medium text-text-primary">
+                {subscriptionStale
+                  ? t('account.subscriptionStaleTitle', 'Membership not refreshed')
+                  : t('account.subscriptionUnavailableTitle', 'Membership unavailable')}
+              </span>
+              <span className="text-text-secondary">
+                {' · '}
+                {subscriptionStale
+                  ? t('account.subscriptionStaleBody', 'using your last verified plan')
+                  : t('account.subscriptionUnavailableBody', 'try again shortly')}
+              </span>
+            </p>
+            <button
+              type="button"
+              onClick={() => void retrySubscription(true)}
+              disabled={subscriptionRefreshLoading || retryingSubscription}
+              className="h-7 shrink-0 rounded-[6px] border border-amber-400/30 bg-transparent px-2 text-[11px] font-medium text-text-primary transition-colors hover:bg-bg-hover disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              {subscriptionRefreshLoading || retryingSubscription
+                ? t('account.subscriptionRetrying', 'Checking...')
+                : t('account.subscriptionRetry', 'Try again')}
+            </button>
+          </div>
+        </section>
+      )}
 
       {/* User info */}
-      <div className="border border-border rounded-[10px] overflow-hidden">
-        <InfoRow label={t('account.email')} value={user!.email} />
-        {user!.name && <InfoRow label={t('account.name')} value={user!.name} />}
-        <InfoRow label={t('account.plan')} value={displayName} />
+      <div className="account-profile-card">
+        <div data-account-profile="" className="flex min-w-0 items-start justify-between gap-4">
+          <div className="flex min-w-0 items-center gap-3">
+            <span className="account-avatar" aria-hidden="true">
+              <UserCircle size={25} />
+            </span>
+            <div className="min-w-0">
+              <h2 className="m-0 break-words text-[18px] font-semibold leading-6 text-text-primary">
+                {user!.name || t('account.title')}
+              </h2>
+              <p className="m-0 mt-2 min-w-0 break-words text-[13px] leading-5 text-text-tertiary">
+                {user!.email}
+              </p>
+            </div>
+          </div>
+          <div className="flex shrink-0 items-center gap-2">
+            <span className="rounded-[6px] bg-fill-thin px-2 py-1 text-[12px] font-medium text-text-secondary">
+              {subscriptionUnavailable
+                ? t('account.subscriptionStatusUnknown', 'Temporarily unavailable')
+                : displayName}
+            </span>
+            {!subscriptionStale && !subscriptionUnavailable && (
+              <button
+                type="button"
+                aria-label={t('account.subscriptionRefresh')}
+                title={t('account.subscriptionRefresh')}
+                disabled={subscriptionRefreshLoading || retryingSubscription}
+                onClick={() => void retrySubscription(true)}
+                className="grid h-7 w-7 place-items-center rounded-full text-text-tertiary hover:bg-fill-hover disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                {subscriptionRefreshLoading || retryingSubscription ? (
+                  <Loader2 size={14} className="animate-spin" aria-hidden="true" />
+                ) : (
+                  <RefreshCw size={14} aria-hidden="true" />
+                )}
+              </button>
+            )}
+          </div>
+        </div>
         {(isAppSumo || isDirectLifetime) && (
           <InfoRow
             label={t('account.license', 'License')}
@@ -714,20 +814,22 @@ function AccountDetails() {
         {canManageSubscription && subscriptionEnd && (
           <InfoRow
             label={t('account.renews')}
-            value={new Date(subscriptionEnd).toLocaleDateString()}
+            value={new Date(subscriptionEnd).toLocaleDateString(i18n.language)}
           />
         )}
         {wordsResetAt && (
           <InfoRow
             label={t('account.resets', 'Resets')}
-            value={new Date(wordsResetAt).toLocaleDateString()}
+            value={new Date(wordsResetAt).toLocaleDateString(i18n.language)}
           />
         )}
       </div>
 
+      {user && <HistorySyncAuthorization key={user.id} owner={user} />}
+
       {/* Security */}
-      <section className="border border-border rounded-[10px] overflow-hidden">
-        <div className="min-h-10 px-3 py-2.5 flex items-center justify-between gap-3 bg-bg-secondary/50">
+      <section className="account-section">
+        <div className="min-h-10 py-4 flex items-center justify-between gap-3">
           <div className="flex items-center gap-2 text-text-primary font-medium">
             <KeyRound size={14} aria-hidden="true" />
             <span>{t('account.security', 'Security')}</span>
@@ -764,20 +866,30 @@ function AccountDetails() {
       )}
 
       {/* Quota */}
-      {wordsLimit > 0 ? (
-        <div className="border border-border rounded-[10px] overflow-hidden">
-          <div className="px-3 py-2.5 bg-bg-secondary/50 border-b border-border">
-            <h3 className="text-[13px] font-medium text-text-primary">
-              {t('account.cloudWordsThisMonth', 'Cloud words this month')}
+      {!subscriptionUnavailable && quotaDataAvailable !== false && wordsLimit > 0 ? (
+        <div className="account-quota-card">
+          <div className="flex items-center justify-between gap-3">
+            <h3 className="text-[13px] font-semibold text-text-primary">
+              {t('upgrade.cloudWords')}
             </h3>
+            {!isAppSumo && !isDirectLifetime && (
+              <button
+                type="button"
+                onClick={() => navigate('upgrade')}
+                className="rounded-[8px] bg-accent px-3 py-1.5 text-[12px] font-medium text-white hover:bg-accent-hover"
+              >
+                {t('upgrade.title')}
+              </button>
+            )}
           </div>
-          <div className="px-3 py-3 space-y-3">
+          <div className="py-4 space-y-3">
             <QuotaBar
-              label={t('account.cloudWords', 'Cloud words')}
+              label={t('onboarding.account.freePlanQuota')}
               used={wordsUsed}
               limit={wordsLimit}
               unit={t('account.quotaKWords', 'k words')}
               divisor={1000}
+              remaining
             />
             <p className="text-[11px] text-text-tertiary">
               {t(
@@ -787,43 +899,23 @@ function AccountDetails() {
             </p>
           </div>
         </div>
-      ) : sttSecondsLimit > 0 ? (
-        <div className="border border-border rounded-[10px] overflow-hidden">
-          <div className="px-3 py-2.5 bg-bg-secondary/50 border-b border-border">
-            <h3 className="text-[13px] font-medium text-text-primary">
-              {hasCloudAccess
-                ? t('account.usageThisMonth')
-                : t('account.freeCredit', 'Free Credit')}
-            </h3>
-          </div>
-          <div className="px-3 py-3 space-y-3">
-            <QuotaBar
-              label={t('upgrade.stt')}
-              used={sttSecondsUsed}
-              limit={sttSecondsLimit}
-              unit={sttSecondsLimit >= 3600 ? t('account.quotaHours') : t('account.quotaMin')}
-              divisor={sttSecondsLimit >= 3600 ? 3600 : 60}
-            />
-            <QuotaBar
-              label={t('upgrade.llm')}
-              used={llmTokensUsed}
-              limit={llmTokensLimit}
-              unit={t('account.quotaTokens')}
-              divisor={1000}
-            />
-          </div>
-        </div>
       ) : null}
 
       {/* Cloud backup (Pro) */}
       {hasCloudAccess && (
-        <div className="border border-border rounded-[10px] overflow-hidden">
-          <div className="px-3 py-2.5 bg-bg-secondary/50 border-b border-border">
+        <div className="account-section">
+          <div className="pb-2">
             <h3 className="text-[13px] font-medium text-text-primary">
               {t('account.cloudBackup')}
             </h3>
           </div>
-          <div className="px-3 py-3 space-y-2">
+          <div className="py-4 space-y-2">
+            <p className="text-[12px] leading-5 text-text-secondary">
+              {t(
+                'account.backupScope',
+                'Backs up settings, dictionary and up to 5000 history entries. Recordings are not included.',
+              )}
+            </p>
             <div className="flex gap-2">
               <button
                 onClick={handleBackup}
@@ -833,7 +925,11 @@ function AccountDetails() {
                 <Upload size={14} /> {t('account.backup')}
               </button>
               <button
-                onClick={handleRestore}
+                onClick={() => {
+                  if (!user || backupLoading || useAuthStore.getState().user !== user) return
+                  restoreConfirmed.current = false
+                  setRestoreOwner(user)
+                }}
                 disabled={backupLoading}
                 className="flex-1 py-2 rounded-[8px] border border-border bg-transparent text-text-primary text-[13px] font-medium cursor-pointer hover:bg-bg-secondary transition-colors disabled:opacity-50 flex items-center justify-center gap-1.5"
               >
@@ -852,7 +948,75 @@ function AccountDetails() {
         </div>
       )}
 
+      {restoreOwner && restoreOwner === user && hasCloudAccess && (
+        <Modal
+          title={t('account.restoreConfirmTitle')}
+          role="alertdialog"
+          closeOnBackdrop={false}
+          onClose={() => setRestoreOwner(null)}
+        >
+          <p className="text-[13px] leading-5 text-text-secondary">
+            {t('account.restoreConfirmDescription')}
+          </p>
+          <div className="mt-4 flex justify-end gap-2">
+            <button
+              type="button"
+              className="btn-secondary"
+              data-autofocus
+              onClick={() => setRestoreOwner(null)}
+            >
+              {t('common.cancel')}
+            </button>
+            <button
+              type="button"
+              className="btn-primary"
+              disabled={backupLoading}
+              onClick={() => {
+                if (
+                  restoreConfirmed.current ||
+                  backupLoading ||
+                  useAuthStore.getState().user !== restoreOwner ||
+                  !hasManagedCloudAccess(useAuthStore.getState())
+                )
+                  return
+                restoreConfirmed.current = true
+                setRestoreOwner(null)
+                void handleRestore()
+              }}
+            >
+              {t('account.restore')}
+            </button>
+          </div>
+        </Modal>
+      )}
+
       {/* Manage subscription (Pro) */}
+      {isCreemPaymentFailed && (
+        <section className="rounded-[10px] border border-amber-400/30 px-3 py-3">
+          <div className="flex items-start gap-2.5">
+            <span
+              className="mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full bg-amber-500"
+              aria-hidden="true"
+            />
+            <div className="min-w-0 flex-1">
+              <p className="font-medium text-text-primary">{t('upgrade.paymentNeedsAttention')}</p>
+              <p className="mt-0.5 text-[12px] leading-5 text-text-secondary">
+                {t('upgrade.migrationDescription')}
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={handleMigrateToStripe}
+            disabled={migrationLoading}
+            className="mt-3 flex w-full items-center justify-center gap-1.5 rounded-[8px] bg-accent py-2 text-[13px] font-medium text-white transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            {migrationLoading && <Loader2 size={14} className="animate-spin" />}
+            {migrationLoading ? t('upgrade.openingCheckout') : t('upgrade.switchToStripe')}
+          </button>
+        </section>
+      )}
+
       {canManageSubscription && (
         <button
           onClick={handleManageSubscription}
@@ -864,14 +1028,26 @@ function AccountDetails() {
           ) : (
             <ExternalLink size={14} />
           )}
-          {portalLoading ? t('account.opening') : t('account.manageSubscription')}
+          {portalLoading ? t('account.opening') : t('account.managePayment')}
         </button>
+      )}
+
+      {user && checkoutPending && (
+        <p role="status" className="text-text-secondary">
+          {t('upgrade.checkoutAwaitingConfirmation')}
+        </p>
+      )}
+      {billingError && (
+        <p role="alert" className="text-[12px] text-error [overflow-wrap:anywhere]">
+          {billingError}
+        </p>
       )}
 
       {/* Sign out */}
       <button
-        onClick={signOut}
-        className="w-full py-2 rounded-[8px] border border-border bg-transparent text-red-500 text-[13px] font-medium cursor-pointer hover:bg-red-500/5 transition-colors flex items-center justify-center gap-1.5"
+        onClick={handleSignOut}
+        disabled={signingOut}
+        className="btn-outline min-h-10 w-full text-error text-[14px] font-medium cursor-pointer hover:bg-error/5 transition-colors flex items-center justify-center gap-1.5 disabled:opacity-50 disabled:cursor-not-allowed"
       >
         <LogOut size={14} />
         {t('account.signOut')}
@@ -882,57 +1058,9 @@ function AccountDetails() {
 
 function InfoRow({ label, value }: { label: string; value: string }) {
   return (
-    <div className="flex justify-between px-3 py-2.5 border-b border-border last:border-b-0">
-      <span className="text-text-secondary">{label}</span>
-      <span className="text-text-primary">{value}</span>
-    </div>
-  )
-}
-
-function QuotaBar({
-  label,
-  used,
-  limit,
-  unit,
-  divisor,
-}: {
-  label: string
-  used: number
-  limit: number
-  unit: string
-  divisor: number
-}) {
-  const { t } = useTranslation()
-  const pct = limit > 0 ? Math.min((used / limit) * 100, 100) : 0
-  const usedDisplay = (used / divisor).toFixed(1)
-  const limitDisplay = (limit / divisor).toFixed(1)
-
-  return (
-    <div className="space-y-1">
-      <div className="flex justify-between text-[12px]">
-        <span className="text-text-secondary">{label}</span>
-        <span className="text-text-tertiary">
-          {usedDisplay} / {limitDisplay} {unit}
-        </span>
-      </div>
-      <div
-        className="h-1.5 bg-bg-secondary rounded-full overflow-hidden"
-        role="progressbar"
-        aria-valuenow={pct}
-        aria-valuemin={0}
-        aria-valuemax={100}
-        aria-label={t('account.quotaUsage', {
-          label,
-          used: usedDisplay,
-          limit: limitDisplay,
-          unit,
-        })}
-      >
-        <div
-          className={`h-full rounded-full transition-all ${pct > 90 ? 'bg-red-500' : 'bg-accent'}`}
-          style={{ width: `${pct}%` }}
-        />
-      </div>
+    <div className="account-info-row grid grid-cols-[minmax(0,1fr)_minmax(0,2fr)] gap-6 py-4 border-b border-border-thin last:border-b-0">
+      <span className="min-w-0 break-words text-text-secondary">{label}</span>
+      <span className="min-w-0 break-words text-right text-text-primary">{value}</span>
     </div>
   )
 }

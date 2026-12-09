@@ -1,3 +1,5 @@
+import { version as packageVersion } from '../../package.json'
+
 // App metadata
 export const UI_LANGUAGES = [
   { value: 'vi', label: 'Tiếng Việt' },
@@ -14,7 +16,7 @@ export const UI_LANGUAGES = [
 ] as const
 
 export const APP_NAME = 'OpenTypeless'
-export const APP_VERSION = import.meta.env.VITE_APP_VERSION ?? 'v0.1.42'
+export const APP_VERSION = import.meta.env.VITE_APP_VERSION ?? `v${packageVersion}`
 export const CLIENT_VERSION_HEADER = 'X-OpenTypeless-Version'
 export const APP_VERSION_HEADER_VALUE = APP_VERSION.replace(/^v/i, '')
 export const APP_REPO_URL = 'https://github.com/tover0314-w/opentypeless'
@@ -76,9 +78,9 @@ export const LIFETIME_PLAN = {
   benefits: CLOUD_PLAN_BENEFITS,
 } satisfies CheckoutPlan
 
-export const CHECKOUT_PLANS: CheckoutPlan[] = [PRO_PLAN, LIFETIME_PLAN]
+export const CHECKOUT_PLANS: CheckoutPlan[] = [LIFETIME_PLAN, PRO_PLAN]
 
-export const DEFAULT_CHECKOUT_PRODUCT: CheckoutProduct = 'pro_monthly'
+export const DEFAULT_CHECKOUT_PRODUCT: CheckoutProduct = 'lifetime_starter'
 
 export const ACTIVE_CLOUD_PLANS = ['pro', 'lifetime_starter'] as const
 
@@ -164,7 +166,7 @@ export const LLM_DEFAULT_CONFIG: Record<string, { baseUrl: string; model: string
   zhipu: { baseUrl: 'https://open.bigmodel.cn/api/paas/v4', model: 'glm-4-flash' },
   deepseek: { baseUrl: 'https://api.deepseek.com/v1', model: 'deepseek-chat' },
   siliconflow: { baseUrl: 'https://api.siliconflow.cn/v1', model: 'Qwen/Qwen2.5-7B-Instruct' },
-  openai: { baseUrl: 'https://api.openai.com/v1', model: 'gpt-4o-mini' },
+  openai: { baseUrl: 'https://api.openai.com/v1', model: 'gpt-6-luna' },
   gemini: {
     baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai',
     model: 'gemini-2.0-flash',
@@ -176,7 +178,7 @@ export const LLM_DEFAULT_CONFIG: Record<string, { baseUrl: string; model: string
   },
   qwen: { baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1', model: 'qwen-turbo' },
   groq: { baseUrl: 'https://api.groq.com/openai/v1', model: 'llama-3.3-70b-versatile' },
-  claude: { baseUrl: 'https://openrouter.ai/api/v1', model: 'anthropic/claude-sonnet-4' },
+  claude: { baseUrl: 'https://api.anthropic.com/v1', model: 'claude-sonnet-4-0' },
   ollama: { baseUrl: 'http://localhost:11434/v1', model: 'llama3.2' },
   openrouter: { baseUrl: 'https://openrouter.ai/api/v1', model: 'openai/gpt-4o-mini' },
   cloud: { baseUrl: `${API_BASE_URL}/api/proxy`, model: 'default' },

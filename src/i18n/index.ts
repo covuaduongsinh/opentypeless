@@ -11,28 +11,112 @@ import pt from './locales/pt.json'
 import ru from './locales/ru.json'
 import it from './locales/it.json'
 import vi from './locales/vi.json'
+import { personalizationMessages } from './personalization'
+import { onboardingPracticeMessages } from './onboardingPractice'
 
-const savedLang =
-  typeof localStorage !== 'undefined' ? localStorage.getItem('ui_language') || 'vi' : 'vi'
+function cachedLanguage(): string {
+  try {
+    return typeof localStorage !== 'undefined' ? localStorage.getItem('ui_language') || 'vi' : 'vi'
+  } catch {
+    return 'vi'
+  }
+}
+
+const savedLang = cachedLanguage()
 
 i18n.use(initReactI18next).init({
   resources: {
-    en: { translation: en },
-    zh: { translation: zh },
-    ja: { translation: ja },
-    ko: { translation: ko },
-    fr: { translation: fr },
-    de: { translation: de },
-    es: { translation: es },
-    pt: { translation: pt },
-    ru: { translation: ru },
-    it: { translation: it },
-    vi: { translation: vi },
+    en: {
+      translation: {
+        ...en,
+        onboarding: { ...en.onboarding, desktopPractice: onboardingPracticeMessages.en },
+        personalization: personalizationMessages.en,
+      },
+    },
+    zh: {
+      translation: {
+        ...zh,
+        onboarding: { ...zh.onboarding, desktopPractice: onboardingPracticeMessages.zh },
+        personalization: personalizationMessages.zh,
+      },
+    },
+    ja: {
+      translation: {
+        ...ja,
+        onboarding: { ...ja.onboarding, desktopPractice: onboardingPracticeMessages.ja },
+        personalization: personalizationMessages.ja,
+      },
+    },
+    ko: {
+      translation: {
+        ...ko,
+        onboarding: { ...ko.onboarding, desktopPractice: onboardingPracticeMessages.ko },
+        personalization: personalizationMessages.ko,
+      },
+    },
+    fr: {
+      translation: {
+        ...fr,
+        onboarding: { ...fr.onboarding, desktopPractice: onboardingPracticeMessages.fr },
+        personalization: personalizationMessages.fr,
+      },
+    },
+    de: {
+      translation: {
+        ...de,
+        onboarding: { ...de.onboarding, desktopPractice: onboardingPracticeMessages.de },
+        personalization: personalizationMessages.de,
+      },
+    },
+    es: {
+      translation: {
+        ...es,
+        onboarding: { ...es.onboarding, desktopPractice: onboardingPracticeMessages.es },
+        personalization: personalizationMessages.es,
+      },
+    },
+    pt: {
+      translation: {
+        ...pt,
+        onboarding: { ...pt.onboarding, desktopPractice: onboardingPracticeMessages.pt },
+        personalization: personalizationMessages.pt,
+      },
+    },
+    ru: {
+      translation: {
+        ...ru,
+        onboarding: { ...ru.onboarding, desktopPractice: onboardingPracticeMessages.ru },
+        personalization: personalizationMessages.ru,
+      },
+    },
+    it: {
+      translation: {
+        ...it,
+        onboarding: { ...it.onboarding, desktopPractice: onboardingPracticeMessages.it },
+        personalization: personalizationMessages.it,
+      },
+    },
+    vi: {
+      translation: {
+        ...vi,
+        onboarding: { ...vi.onboarding, desktopPractice: onboardingPracticeMessages.vi },
+        personalization: personalizationMessages.vi,
+      },
+    },
   },
   lng: savedLang,
   fallbackLng: 'en',
   supportedLngs: ['en', 'zh', 'ja', 'ko', 'fr', 'de', 'es', 'pt', 'ru', 'it', 'vi'],
   interpolation: { escapeValue: false },
 })
+
+function syncDocumentLanguage() {
+  if (typeof document === 'undefined') return
+  document.documentElement.lang = i18n.resolvedLanguage || 'vi'
+}
+
+i18n.on('languageChanged', syncDocumentLanguage)
+i18n.on('initialized', syncDocumentLanguage)
+syncDocumentLanguage()
 
 export default i18n
